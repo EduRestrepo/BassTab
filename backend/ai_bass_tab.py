@@ -104,8 +104,8 @@ def convert_audio_to_wav(input_path: str, out_wav: str):
     return out_wav
 
 
-def bandpass_bass(y: np.ndarray, sr: int, low_hz=38.0, high_hz=360.0) -> np.ndarray:
-    sos = butter(4, [low_hz, high_hz], btype="bandpass", fs=sr, output="sos")
+def bandpass_bass(y: np.ndarray, sr: int, low_hz=38.0, high_hz=185.0, order=6) -> np.ndarray:
+    sos = butter(order, [low_hz, high_hz], btype="bandpass", fs=sr, output="sos")
     return sosfiltfilt(sos, y)
 
 
@@ -331,7 +331,7 @@ def build_musicxml(
     return pretty.decode("utf-8")
 
 
-def transcribe_bass(wav_path: str, output_xml: str, title: str, artist: str):
+def transcribe_bass(wav_path: str, output_xml: str, title: str, artist: str, is_bass_stem: bool = False):
     emit("analyze", 25, "Cargando audio y aislando frecuencias de bajo...")
     y, sr = librosa.load(wav_path, sr=22050, mono=True)
     duration_sec = len(y) / sr
@@ -347,21 +347,25 @@ def transcribe_bass(wav_path: str, output_xml: str, title: str, artist: str):
     beat_times = librosa.frames_to_time(beat_frames, sr=sr)
     first_beat_sec = float(beat_times[0]) if len(beat_times) > 0 else 0.0
 
-    # Isolate harmonic low-end (removes kick drum thump + vocals/hi-hats)
+    # Isolate harmonic low-end:
+    # On full mixes, use a steep 6th-order 38-185 Hz filter so piano/guitar chords
+    # (which dominate 190-360 Hz) do not hijack pYIN an octave up.
     emit("transcribe", 52, f"Aislando bajo eléctrico (BPM: {bpm})...")
-    y_bass = bandpass_bass(y, sr, low_hz=38.0, high_hz=360.0)
-    y_harm, _ = librosa.effects.hpss(y_bass, margin=2.0)
+    high_cut = 300.0 if is_bass_stem else 185.0
+    y_bass = bandpass_bass(y, sr, low_hz=38.0, high_hz=high_cut, order=6)
+    y_harm, _ = librosa.effects.hpss(y_bass, margin=2.5)
 
-    # Downsample to 11025 Hz for ~2.5x faster pYIN while keeping full bass fidelity (<360 Hz)
+    # Downsample to 11025 Hz for ~2.5x faster pYIN while keeping full bass fidelity
     emit("transcribe", 68, "Detectando notas del bajo con pYIN...")
     sr_low = 11025
     y_low = librosa.resample(y_harm, orig_sr=sr, target_sr=sr_low)
     hop_length = 256
     fmin_hz = float(librosa.midi_to_hz(BASS_STRINGS[-1][1] - 1))
+    fmax_hz = 290.0 if is_bass_stem else 180.0
     f0, voiced_flag, voiced_probs = librosa.pyin(
         y_low,
         fmin=max(29.0, fmin_hz),
-        fmax=330.0,
+        fmax=fmax_hz,
         sr=sr_low,
         frame_length=2048,
         hop_length=hop_length,
@@ -426,6 +430,7 @@ def main():
     parser.add_argument("--title", default="AI Bass Tab")
     parser.add_argument("--artist", default="")
     parser.add_argument("--tuning", default="standard4", choices=list(TUNINGS.keys()))
+    parser.add_argument("--is-bass-stem", action="store_true", help="Input audio is already an isolated bass stem")
     args = parser.parse_args()
 
     global BASS_STRINGS
@@ -440,7 +445,7 @@ def main():
             wav_path = convert_audio_to_wav(args.audio, base_wav + ".wav")
         else:
             wav_path = download_youtube_audio(args.youtube, base_wav)
-        transcribe_bass(wav_path, args.output, args.title, args.artist)
+        transcribe_bass(wav_path, args.output, args.title, args.artist, is_bass_stem=args.is_bass_stem)
 
 
 if __name__ == "__main__":
