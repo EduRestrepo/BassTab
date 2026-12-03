@@ -2,7 +2,7 @@ import { serve, ServerType } from "@hono/node-server";
 import { Context, Hono } from "@hono/hono";
 import * as fs from "@std/fs";
 import { auth, checkLogin, getCurrentSession, isFinishSetup, isLoggedIn } from "./auth.ts";
-import { SignUpSchema, SyncRequestSchema, UpdateTabFavSchema, UpdateTabInfoSchema, YoutubeAddDataSchema } from "./zod.ts";
+import { SignUpSchema, SyncRequestSchema, UpdateTabFavSchema, UpdateTabInfoSchema, YoutubeAddDataSchema, YoutubeNewTabSchema } from "./zod.ts";
 import { db, hasUser, isInitDB, kv, migrate } from "./db.ts";
 import { cors } from "@hono/hono/cors";
 import { serveStatic } from "@hono/hono/deno";
@@ -38,6 +38,9 @@ import "@std/dotenv/load";
 import { socketIO } from "./socket.ts";
 import * as cheerio from "cheerio";
 import { getSeparateJob, isModelInstalled, isOrtInstalled, isSeparateBusy, startMute, startSeparate } from "./separate.ts";
+import { searchYoutubeVideos } from "./youtube.ts";
+import { downloadOnlineTab, searchOnlineTabs } from "./tab_search.ts";
+import { getAiTabJob, isAiTabBusy, startAiBassTab } from "./ai_tab.ts";
 
 let httpServer: ServerType;
 
@@ -199,6 +202,53 @@ export async function main() {
         }
     });
 
+    // Create Tab from YouTube URL (empty bass template + linked YouTube video)
+    app.post("/api/new-tab/youtube", async (c) => {
+        try {
+            await checkLogin(c);
+
+            const body = await c.req.json();
+            const data = YoutubeNewTabSchema.parse(body);
+
+            let title = data.title;
+            let artist = data.artist;
+
+            // Try to fetch YouTube oEmbed metadata if title is default or empty
+            if (!title || title === "YouTube Bass Tab") {
+                try {
+                    const oembedRes = await fetch(
+                        `https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=${encodeURIComponent(data.videoID)}&format=json`,
+                        { signal: AbortSignal.timeout(4000) },
+                    );
+                    if (oembedRes.ok) {
+                        const meta = await oembedRes.json();
+                        if (meta.title) {
+                            title = meta.title;
+                        }
+                        if (!artist && meta.author_name) {
+                            artist = meta.author_name;
+                        }
+                    }
+                } catch {
+                    // Ignore oEmbed failures (offline or rate-limited)
+                }
+            }
+
+            const srcDir = getSourceDir();
+            const templatePath = path.join(srcDir, "./extra/empty-bass.gp");
+            const bytes = await Deno.readFile(templatePath);
+            const id = await createTab(bytes, "gp", title, artist, path.basename(templatePath));
+            await addYoutube(id, data.videoID, title);
+
+            return c.json({
+                ok: true,
+                id,
+            });
+        } catch (e) {
+            return generalError(c, e);
+        }
+    });
+
     // Create Empty Tab
     app.post("/api/new-tab/template/:type", async (c) => {
         try {
@@ -311,6 +361,30 @@ export async function main() {
         }
     });
 
+
+    // Update Tab Playlists / Setlists
+    app.post("/api/tab/:id/playlists", async (c) => {
+        try {
+            await checkLogin(c);
+            const id = c.req.param("id");
+            const body = await c.req.json();
+            const rawList = Array.isArray(body?.playlists) ? body.playlists : [];
+            const playlists = [...new Set(rawList.map((s: unknown) => String(s || "").trim()).filter(Boolean))];
+
+            await checkTabExists(id);
+            await updateConfigJSON(id, async (config) => {
+                config.tab.playlists = playlists;
+            });
+
+            return c.json({
+                ok: true,
+                playlists,
+            });
+        } catch (e) {
+            return generalError(c, e);
+        }
+    });
+
     // Update Tab Favorite Status
     app.post("/api/tab/:id/fav", async (c) => {
         try {
@@ -329,6 +403,7 @@ export async function main() {
             return generalError(c, e);
         }
     });
+
 
     // Replace Tab File
     app.post("/api/tab/:id/replace", async (c) => {
@@ -367,6 +442,52 @@ export async function main() {
         }
     });
 
+    // Replace Tab File from a direct URL (.gp, .gp5, .gpx, .musicxml, etc.)
+    app.post("/api/tab/:id/replace-url", async (c) => {
+        try {
+            await checkLogin(c);
+            const id = c.req.param("id");
+            const tab = await getTab(id);
+
+            const body = await c.req.json();
+            const rawUrl = String(body?.url || "").trim();
+            if (!rawUrl) {
+                throw new Error("URL is required");
+            }
+            const parsedUrl = new URL(rawUrl);
+            if (!["http:", "https:"].includes(parsedUrl.protocol)) {
+                throw new Error("Only HTTP/HTTPS URLs are supported");
+            }
+
+            const res = await fetch(parsedUrl.toString(), {
+                signal: AbortSignal.timeout(15000),
+            });
+            if (!res.ok) {
+                throw new Error(`Failed to download tab (HTTP ${res.status})`);
+            }
+
+            const pathName = parsedUrl.pathname.split("/").pop() || "tab.gp";
+            const ext = pathName.split(".").pop()?.toLowerCase() || "";
+            if (!supportedFormatList.includes(ext)) {
+                throw new Error("Unsupported file format in URL: " + (ext || "unknown"));
+            }
+
+            const arrayBuffer = await res.arrayBuffer();
+            if (arrayBuffer.byteLength === 0) {
+                throw new Error("Downloaded file is empty");
+            }
+
+            await replaceTab(tab, new Uint8Array(arrayBuffer), ext, pathName);
+
+            return c.json({
+                ok: true,
+            });
+        } catch (e) {
+            return generalError(c, e);
+        }
+    });
+
+
     // Delete Tab
     app.delete("/api/tab/:id", async (c) => {
         try {
@@ -382,6 +503,7 @@ export async function main() {
             return generalError(c, e);
         }
     });
+
 
     // Add Audio
     app.post("/api/tab/:id/audio", async (c) => {
@@ -419,6 +541,7 @@ export async function main() {
         }
     });
 
+
     // Save Audio (Metadata only)
     app.post("/api/tab/:id/audio/:filename", async (c) => {
         try {
@@ -441,6 +564,7 @@ export async function main() {
         }
     });
 
+
     // Remove Audio
     app.delete("/api/tab/:id/audio/:filename", async (c) => {
         try {
@@ -457,6 +581,7 @@ export async function main() {
             return generalError(c, e);
         }
     });
+
 
     // Separate Audio into Stems (bass / drums / guitar)
     app.post("/api/tab/:id/audio/:filename/separate", async (c) => {
@@ -488,6 +613,7 @@ export async function main() {
             return generalError(c, e);
         }
     });
+
 
     // Mute a stem in an audio file (produce a mix with bass / guitar removed)
     app.post("/api/tab/:id/audio/:filename/mute", async (c) => {
@@ -528,6 +654,7 @@ export async function main() {
             return generalError(c, e);
         }
     });
+
 
     // Separate Audio Status (used by the UI to poll progress)
     app.get("/api/separate/status", async (c) => {
@@ -633,6 +760,111 @@ export async function main() {
         }
     });
 
+    // AI Bass Tab Generator (/api/tab/:id/generate-ai-tab)
+    app.post("/api/tab/:id/generate-ai-tab", async (c) => {
+        try {
+            await checkLogin(c);
+            const id = c.req.param("id");
+            await checkTabExists(id);
+
+            const body = await c.req.json().catch(() => ({}));
+            const videoID = typeof body?.videoID === "string" && body.videoID.trim() ? body.videoID.trim() : undefined;
+            const audioFilename = typeof body?.audioFilename === "string" && body.audioFilename.trim() ? body.audioFilename.trim() : undefined;
+            const tuning = typeof body?.tuning === "string" && body.tuning.trim() ? body.tuning.trim() : "standard4";
+
+            const job = startAiBassTab(id, videoID, audioFilename, tuning);
+            return c.json({
+                ok: true,
+                job,
+            });
+        } catch (e) {
+            return generalError(c, e);
+        }
+    });
+
+    // AI Bass Tab Generator Status
+    app.get("/api/ai-tab/status", async (c) => {
+        try {
+            await checkLogin(c);
+            return c.json({
+                ok: true,
+                busy: isAiTabBusy(),
+                job: getAiTabJob(),
+            });
+        } catch (e) {
+            return generalError(c, e);
+        }
+    });
+
+    // Search online Guitar Pro tabs (/api/tabs/search-online?q=...)
+    app.get("/api/tabs/search-online", async (c) => {
+        try {
+            await checkLogin(c);
+            const q = c.req.query("q") || "";
+            const results = await searchOnlineTabs(q);
+            return c.json({
+                ok: true,
+                results,
+            });
+        } catch (e) {
+            return generalError(c, e);
+        }
+    });
+
+    // Create a new tab directly from an online Guitar Pro search result
+    app.post("/api/new-tab/gprotab", async (c) => {
+        try {
+            await checkLogin(c);
+            const body = await c.req.json();
+            const tabPath = String(body?.path || "").trim();
+            const { bytes, ext, filename } = await downloadOnlineTab(tabPath);
+            const title = String(body?.title || "").trim() || filename.replace(/\.[^.]+$/, "");
+            const artist = String(body?.artist || "").trim();
+
+            const id = await createTab(bytes, ext, title, artist, filename);
+            return c.json({
+                ok: true,
+                id,
+            });
+        } catch (e) {
+            return generalError(c, e);
+        }
+    });
+
+    // Replace an existing song's tab file from an online Guitar Pro search result
+    app.post("/api/tab/:id/import-gprotab", async (c) => {
+        try {
+            await checkLogin(c);
+            const id = c.req.param("id");
+            const tab = await getTab(id);
+            const body = await c.req.json();
+            const tabPath = String(body?.path || "").trim();
+            const { bytes, ext, filename } = await downloadOnlineTab(tabPath);
+
+            await replaceTab(tab, bytes, ext, filename);
+            return c.json({
+                ok: true,
+            });
+        } catch (e) {
+            return generalError(c, e);
+        }
+    });
+
+    // Search YouTube videos (/api/youtube/search?q=...)
+    app.get("/api/youtube/search", async (c) => {
+        try {
+            await checkLogin(c);
+            const q = c.req.query("q") || "";
+            const results = await searchYoutubeVideos(q);
+            return c.json({
+                ok: true,
+                results,
+            });
+        } catch (e) {
+            return generalError(c, e);
+        }
+    });
+
     // Add Youtube (/api/tab/${tabID}/youtube)
     app.post("/api/tab/:id/youtube", async (c) => {
         try {
@@ -642,11 +874,30 @@ export async function main() {
             const body = await c.req.json();
             const data = YoutubeAddDataSchema.parse(body);
 
+            let title = data.title;
+            if (!title) {
+                try {
+                    const oembedRes = await fetch(
+                        `https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=${encodeURIComponent(data.videoID)}&format=json`,
+                        { signal: AbortSignal.timeout(4000) },
+                    );
+                    if (oembedRes.ok) {
+                        const meta = await oembedRes.json();
+                        if (meta.title) {
+                            title = meta.title;
+                        }
+                    }
+                } catch {
+                    // Ignore oEmbed failures
+                }
+            }
+
             await checkTabExists(id);
-            await addYoutube(id, data.videoID);
+            await addYoutube(id, data.videoID, title);
 
             return c.json({
                 ok: true,
+                title,
             });
         } catch (e) {
             return generalError(c, e);
@@ -674,6 +925,7 @@ export async function main() {
         }
     });
 
+
     // Remove Youtube (DELETE /api/tab/${tabID}/youtube/${videoID})
     app.delete("/api/tab/:id/youtube/:videoID", async (c) => {
         try {
@@ -691,6 +943,7 @@ export async function main() {
             return generalError(c, e);
         }
     });
+
 
     // Serve tab file
     app.get("/api/tab/:id/file", async (c) => {

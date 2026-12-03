@@ -1,6 +1,6 @@
 services:
     app:
-        image: louislam/its-mytabs:1
+        build: .
         ports:
             # Host Port:Container Port
             - "47777:47777"

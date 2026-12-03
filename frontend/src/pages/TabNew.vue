@@ -4,17 +4,25 @@ import Vue3Dropzone from "@jaxtheprime/vue3-dropzone";
 import "@jaxtheprime/vue3-dropzone/dist/style.css";
 import { notify } from "@kyvg/vue3-notification";
 import { baseURL } from "../app.js";
+import { extractYoutubeVideoID } from "../util.ts";
+import YoutubeSearch from "../components/YoutubeSearch.vue";
+import OnlineTabSearch from "../components/OnlineTabSearch.vue";
 import { supportedFormatCommaString } from "../../../backend/common.js";
 
 const alphaTab = await import("@coderline/alphatab");
 
 export default defineComponent({
-    components: { Vue3Dropzone },
+    components: { Vue3Dropzone, YoutubeSearch, OnlineTabSearch },
     data() {
         return {
             files: [],
             supportedFormatCommaString,
             isUploading: false,
+            youtubeURL: "",
+            youtubeTitle: "",
+            youtubeArtist: "",
+            isCreatingYoutube: false,
+            isImportingOnlineTab: false,
         };
     },
     methods: {
@@ -102,6 +110,74 @@ export default defineComponent({
                 this.isUploading = false;
             }
         },
+
+        async selectOnlineTab(item) {
+            this.isImportingOnlineTab = true;
+            try {
+                const res = await fetch(baseURL + "/api/new-tab/gprotab", {
+                    method: "POST",
+                    credentials: "include",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        path: item.path,
+                        title: item.title,
+                        artist: item.artist,
+                    }),
+                });
+                if (!res.ok) {
+                    const err = await res.json().catch(() => ({}));
+                    throw new Error(err.msg || "Failed to import tab");
+                }
+                const data = await res.json();
+                notify({ text: `Tablatura "${item.title}" guardada en tu biblioteca!`, type: "success" });
+                if (data.id) {
+                    this.$router.push(`/tab/${data.id}`);
+                }
+            } catch (e) {
+                notify({ text: e.message || "Error al importar tablatura", type: "error" });
+            } finally {
+                this.isImportingOnlineTab = false;
+            }
+        },
+
+        async selectYoutubeResult(item) {
+            this.youtubeURL = item.videoID;
+            this.youtubeTitle = item.title;
+            this.youtubeArtist = item.channel;
+            await this.createFromYoutube();
+        },
+
+        async createFromYoutube() {
+            this.isCreatingYoutube = true;
+            try {
+                const videoID = extractYoutubeVideoID(this.youtubeURL);
+                const res = await fetch(baseURL + "/api/new-tab/youtube", {
+                    method: "POST",
+                    credentials: "include",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        videoID,
+                        title: this.youtubeTitle.trim() || "YouTube Bass Tab",
+                        artist: this.youtubeArtist.trim(),
+                    }),
+                });
+
+                if (!res.ok) {
+                    const err = await res.json().catch(() => ({}));
+                    throw new Error(err.msg || "Failed to create song from YouTube");
+                }
+
+                const data = await res.json();
+                notify({ text: "YouTube song saved to your library!", type: "success" });
+                if (data.id) {
+                    this.$router.push(`/tab/${data.id}?audio=youtube-${videoID}`);
+                }
+            } catch (e) {
+                notify({ text: e.message || "Invalid YouTube URL", type: "error" });
+            } finally {
+                this.isCreatingYoutube = false;
+            }
+        },
     },
 });
 </script>
@@ -128,6 +204,60 @@ export default defineComponent({
         >
             {{ isUploading ? "Uploading..." : "Upload" }}
         </button>
+
+        <div class="card bg-dark border-secondary mt-4 p-3">
+            <h5 class="mb-2">Buscar solo Tablatura (Guitar Pro)</h5>
+            <p class="text-secondary small mb-3">
+                Busca la canción y guárdala directamente en tu biblioteca sin necesidad de vídeo ni subir archivos.
+            </p>
+            <OnlineTabSearch
+                action-label="Guardar y tocar"
+                :busy="isImportingOnlineTab"
+                @select="selectOnlineTab"
+            />
+        </div>
+
+        <div class="card bg-dark border-secondary mt-4 p-3">
+            <h5 class="mb-3">Add Song from YouTube (Search or Link)</h5>
+            <YoutubeSearch action-label="Guardar y tocar" @select="selectYoutubeResult" class="mb-3" />
+            <div class="text-secondary small mb-2">O pega directamente un enlace de YouTube:</div>
+            <div class="row g-2">
+                <div class="col-12">
+                    <input
+                        v-model="youtubeURL"
+                        type="text"
+                        class="form-control"
+                        placeholder="https://www.youtube.com/watch?v=... or https://youtu.be/..."
+                        @keyup.enter="createFromYoutube"
+                    />
+                </div>
+                <div class="col-md-6">
+                    <input
+                        v-model="youtubeTitle"
+                        type="text"
+                        class="form-control"
+                        placeholder="Song Title (optional, auto-fetched)"
+                    />
+                </div>
+                <div class="col-md-6">
+                    <input
+                        v-model="youtubeArtist"
+                        type="text"
+                        class="form-control"
+                        placeholder="Artist (optional, auto-fetched)"
+                    />
+                </div>
+                <div class="col-12">
+                    <button
+                        @click="createFromYoutube"
+                        class="btn btn-outline-primary w-100"
+                        :disabled="isCreatingYoutube || !youtubeURL.trim()"
+                    >
+                        {{ isCreatingYoutube ? "Saving..." : "Save YouTube Song & Open Player" }}
+                    </button>
+                </div>
+            </div>
+        </div>
 
         <ul class="mt-3">
             <li>

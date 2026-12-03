@@ -18,9 +18,14 @@ import { BDropdown, BDropdownDivider, BDropdownItem } from "bootstrap-vue-next";
 import { notify } from "@kyvg/vue3-notification";
 import { FontAwesomeIcon } from "@fortawesome/vue-fontawesome";
 import { isLoggedIn } from "../auth-client.js";
-import { getKeySignature } from "../util.ts";
+import { getKeySignature, extractYoutubeVideoID, midiToNoteLetter, midiToNoteName } from "../util.ts";
 import { countIn } from "../count-in.ts";
 import { setupSelection } from "../selection.ts";
+import BassFretboard from "../components/BassFretboard.vue";
+import YoutubeSearch from "../components/YoutubeSearch.vue";
+import TabSearchModal from "../components/TabSearchModal.vue";
+import BassTunerModal from "../components/BassTunerModal.vue";
+import { AudioBassEQ, BassSynthGuide } from "../audio-mixer.ts";
 
 const alphaTab = await import("@coderline/alphatab");
 const { ScrollMode, StaveProfile } = alphaTab;
@@ -46,7 +51,11 @@ export default defineComponent({
 
     youtubePlayer: null,
 
-    components: { FontAwesomeIcon, BDropdownDivider, BDropdownItem, BDropdown },
+    bassSynthGuide: null,
+
+    audioBassEQ: null,
+
+    components: { FontAwesomeIcon, BDropdownDivider, BDropdownItem, BDropdown, BassFretboard, YoutubeSearch, TabSearchModal, BassTunerModal },
     emits: ["setFixedHeader"],
     data() {
         return {
@@ -84,9 +93,11 @@ export default defineComponent({
             keepAwakeContext: null,
 
             keyEvents: (e) => {
-                // Do not handle these tagName, because the only input is sync point, it is weird when play space to test the sync point
-                // It will type a space in the input instead of playing the music
-                // element.tagName === "INPUT" || element.tagName === "TEXTAREA" || element.isContentEditable
+                // Ignore shortcuts when typing in inputs/modals
+                const tag = e.target?.tagName;
+                if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || e.target?.isContentEditable) {
+                    return;
+                }
 
                 if (e.code === "Space") {
                     e.preventDefault();
@@ -108,12 +119,56 @@ export default defineComponent({
                 } else if (e.code === "KeyS") {
                     e.preventDefault();
                     this.playFromFirstBarContainingNotes(-2);
+                } else if (e.key === "+" || e.key === "=") {
+                    e.preventDefault();
+                    this.bassVolume = Math.min(150, Number(this.bassVolume) + 10);
+                } else if (e.key === "-") {
+                    e.preventDefault();
+                    this.bassVolume = Math.max(0, Number(this.bassVolume) - 10);
+                } else if (e.key === "[") {
+                    e.preventDefault();
+                    this.speed = Math.max(25, Number(this.speed) - 5);
+                } else if (e.key === "]") {
+                    e.preventDefault();
+                    this.speed = Math.min(150, Number(this.speed) + 5);
+                } else if (e.code === "KeyF") {
+                    e.preventDefault();
+                    this.showFretboard = !this.showFretboard;
+                } else if (e.code === "KeyT") {
+                    e.preventDefault();
+                    this.tapToSync();
                 }
             },
             setting: {},
             simpleSyncSecond: -1,
             toolbarAutoHide: false,
             isInitializingAudio: false, // Flag to prevent sync point clearing during audio init
+
+            // Bass & Songsterr-style Practice Controls
+            bassVolume: 100,
+            lastBassVolume: 100,
+            bassGuideVolume: 65,
+            youtubeVolume: 100,
+            showFretboard: true,
+            youtubeLayout: "pip", // "pip" | "split" | "minimized"
+            progressiveLoop: false,
+            showYoutubeModal: false,
+            showTabSearchModal: false,
+            showTunerModal: false,
+            aiTuning: "standard4",
+            aiGenerating: false,
+            aiJob: null,
+            aiPollTimer: null,
+            youtubePastScoreEnd: false,
+            explicitPause: false,
+            quickYoutubeUrl: "",
+            addingYoutube: false,
+            activeNotes: [],
+            nextNotes: [],
+            currentBarNumber: 1,
+            totalBars: 1,
+            currentTempo: 120,
+            trackTunings: [43, 38, 33, 28],
         };
     },
     computed: {
@@ -229,7 +284,9 @@ export default defineComponent({
             } else {
                 countIn.cancel();
                 this.isCountingIn = false;
+                this.explicitPause = true;
                 this.api.pause();
+                this.explicitPause = false;
                 releaseWakeLock();
             }
 
@@ -355,6 +412,32 @@ export default defineComponent({
             }
 
             this.setConfig("audio", this.currentAudio);
+            this.applyBassVolume();
+        },
+
+        bassVolume(val) {
+            const num = Math.max(0, Math.min(150, Number(val) || 0));
+            if (num !== val) {
+                this.bassVolume = num;
+            }
+            this.setConfig("bassVolume", num);
+            this.applyBassVolume();
+        },
+
+        youtubeVolume(val) {
+            const num = Math.max(0, Math.min(100, Number(val) || 0));
+            this.setConfig("youtubeVolume", num);
+            if (this.youtubePlayer?.setVolume) {
+                this.youtubePlayer.setVolume(num);
+            }
+        },
+
+        showFretboard(val) {
+            this.setConfig("showFretboard", val);
+        },
+
+        youtubeLayout(val) {
+            this.setConfig("youtubeLayout", val);
         },
     },
 
@@ -364,6 +447,12 @@ export default defineComponent({
         this.setting = getSetting();
         this.toolbarHidden = this.setting.toolbarAutoHide;
         this.tabID = this.$route.params.id;
+        this.bassSynthGuide = new BassSynthGuide();
+        this.audioBassEQ = new AudioBassEQ();
+        this.bassVolume = this.getConfig("bassVolume", 100);
+        this.youtubeVolume = this.getConfig("youtubeVolume", 100);
+        this.showFretboard = this.getConfig("showFretboard", true);
+        this.youtubeLayout = this.getConfig("youtubeLayout", "pip");
         const urlParams = new URLSearchParams(window.location.search);
 
         try {
@@ -432,6 +521,12 @@ export default defineComponent({
     beforeUnmount() {
         console.log("Before unmount");
         this.destroyContainer();
+        this.bassSynthGuide?.dispose();
+        this.audioBassEQ?.dispose();
+        if (this.aiPollTimer) {
+            clearInterval(this.aiPollTimer);
+            this.aiPollTimer = null;
+        }
         window.removeEventListener("keydown", this.keyEvents);
         window.removeEventListener("pointerdown", this.keepAudioDeviceAwake);
         this.closeKeepAwakeContext();
@@ -912,6 +1007,35 @@ export default defineComponent({
                     if (this.playing && this.enableCountIn) {
                         this.startPlayback();
                     }
+
+                    this.updateFretboardFromBeat(beat);
+                });
+
+                this.api.activeBeatsChanged.on((args) => {
+                    const beats = args?.activeBeats || [];
+                    if (!beats.length) {
+                        return;
+                    }
+                    const trackBeat = beats.find((b) => b.voice?.bar?.staff?.track?.index === this.selectedTrack) || beats[0];
+                    this.updateFretboardFromBeat(trackBeat);
+
+                    // Play Web Audio Bass Guide when using YouTube or No Audio
+                    if (
+                        this.playing &&
+                        (this.currentAudio.startsWith("youtube-") || this.currentAudio === "none") &&
+                        this.bassVolume > 0 &&
+                        this.bassSynthGuide
+                    ) {
+                        const midiNotes = (trackBeat.notes || [])
+                            .filter((n) => !n.isDead && !n.isTieDestination)
+                            .map((n) => this.getNoteMidi(n))
+                            .filter((m) => m > 0);
+                        if (midiNotes.length > 0) {
+                            const bpm = Math.max(30, this.currentTempo * (this.speed / 100));
+                            const durSec = (60 / bpm) * 0.9;
+                            this.bassSynthGuide.playNotes(midiNotes, durSec);
+                        }
+                    }
                 });
 
                 // iOS 16.4+: Enable audio playback even when silent switch is ON
@@ -1003,6 +1127,10 @@ export default defineComponent({
                     this.selectedTrack = trackID;
 
                     this.enableBackingTrack = this.hasBackingTrack();
+                    this.totalBars = score.masterBars?.length ?? 1;
+                    this.currentTempo = score.tempo ?? 120;
+                    this.updateTrackTunings(trackID);
+                    this.applyBassVolume();
 
                     this.ready = true;
                     resolve(trackID);
@@ -1010,15 +1138,35 @@ export default defineComponent({
 
                 this.api.playerFinished.on(() => {
                     if (!this.isLooping) {
-                        this.playing = false;
-                    } else if (this.enableCountIn) {
-                        // Looping a highlighted range wraps back to its start and
-                        // keeps playing; count in again before the next iteration.
-                        const range = this.api.playbackRange;
-                        if (range) {
-                            this.api.tickPosition = range.startTick;
+                        // Do not cut off a YouTube video if the tab (e.g. empty-bass.gp) is shorter than the video
+                        if (
+                            this.currentAudio.startsWith("youtube-") &&
+                            !this.playbackRange &&
+                            this.youtubePlayer?.getPlayerState?.() === YT.PlayerState.PLAYING
+                        ) {
+                            const dur = this.youtubePlayer.getDuration?.() || 0;
+                            const cur = this.youtubePlayer.getCurrentTime?.() || 0;
+                            if (dur > 0 && cur < dur - 2) {
+                                // Stop feeding position updates past score end so alphaTab doesn't loop/freeze YouTube
+                                this.youtubePastScoreEnd = true;
+                                return;
+                            }
                         }
-                        this.startPlayback();
+                        this.playing = false;
+                        this.bassSynthGuide?.stopAll();
+                    } else {
+                        if (this.progressiveLoop && this.speed < 100) {
+                            this.speed = Math.min(100, Number(this.speed) + 5);
+                        }
+                        if (this.enableCountIn) {
+                            // Looping a highlighted range wraps back to its start and
+                            // keeps playing; count in again before the next iteration.
+                            const range = this.api.playbackRange;
+                            if (range) {
+                                this.api.tickPosition = range.startTick;
+                            }
+                            this.startPlayback();
+                        }
                     }
                 });
             });
@@ -1339,6 +1487,8 @@ export default defineComponent({
             audioPlayer.src = path;
             audioPlayer.load();
             audioPlayer.playbackRate = this.api.playbackSpeed;
+            this.audioBassEQ?.attach(audioPlayer);
+            this.audioBassEQ?.setBassLevel(this.bassVolume / 100);
 
             // Switching in an external audio element resets it to position 0,
             // which drags the cursor to the first bar. If a playback range is
@@ -1481,14 +1631,28 @@ export default defineComponent({
                         //
                         switch (e.data) {
                             case YT.PlayerState.PLAYING:
+                                window.clearInterval(currentTimeInterval);
                                 currentTimeInterval = window.setInterval(() => {
-                                    this.api?.player?.output?.updatePosition?.(player.getCurrentTime() * 1000);
+                                    const curMs = player.getCurrentTime() * 1000;
+                                    // If user scrubbed back before the end of the score, resume syncing
+                                    const endMs = this.api?.player?.endTime || 0;
+                                    if (this.youtubePastScoreEnd) {
+                                        if (endMs > 0 && curMs < endMs - 500) {
+                                            this.youtubePastScoreEnd = false;
+                                        } else {
+                                            return;
+                                        }
+                                    }
+                                    this.api?.player?.output?.updatePosition?.(curMs);
                                 }, 50);
                                 this.playing = true;
-                                this.api?.play();
+                                if (!this.youtubePastScoreEnd) {
+                                    this.api?.play();
+                                }
                                 break;
                             case YT.PlayerState.ENDED:
                                 window.clearInterval(currentTimeInterval);
+                                this.youtubePastScoreEnd = false;
                                 this.playing = false;
                                 this.api?.stop();
                                 break;
@@ -1517,6 +1681,7 @@ export default defineComponent({
 
             await youtubePlayerReady.promise;
             console.log("YouTube Player ready");
+            player.setVolume(this.youtubeVolume);
 
             let initialSeek = -1;
             const alphaTabYoutubeHandler = {
@@ -1537,7 +1702,12 @@ export default defineComponent({
                 set masterVolume(value) {
                     player.setVolume(value * 100);
                 },
-                seekTo(time) {
+                seekTo: (time) => {
+                    // Ignore automatic rewind-to-0 triggered when alphaTab finishes a shorter score
+                    if (this.youtubePastScoreEnd && time === 0 && !this.explicitPause) {
+                        return;
+                    }
+                    this.youtubePastScoreEnd = false;
                     if (
                         player.getPlayerState() !== YT.PlayerState.PAUSED &&
                         player.getPlayerState() !== YT.PlayerState.PLAYING
@@ -1554,7 +1724,20 @@ export default defineComponent({
                         initialSeek = -1;
                     }
                 },
-                pause() {
+                pause: () => {
+                    // Ignore auto-pause from alphaTab reaching the end of a short/empty tab
+                    // while the YouTube video is still playing.
+                    if (
+                        !this.explicitPause &&
+                        !this.playbackRange &&
+                        player.getPlayerState() === YT.PlayerState.PLAYING
+                    ) {
+                        const dur = player.getDuration?.() || 0;
+                        const cur = player.getCurrentTime?.() || 0;
+                        if (dur > 0 && cur < dur - 2) {
+                            return;
+                        }
+                    }
                     player.pauseVideo();
                 },
             };
@@ -1605,6 +1788,269 @@ export default defineComponent({
          * this.selectedTrack must be set before calling this function.
          * @returns {boolean}
          */
+        /**
+         * Extract MIDI pitch for an alphaTab Note.
+         */
+        getNoteMidi(note) {
+            if (typeof note.realValue === "number" && note.realValue > 0) {
+                return note.realValue;
+            }
+            const tunings = this.trackTunings;
+            const idx = tunings.length - note.string;
+            const openMidi = tunings[idx] ?? 28;
+            return openMidi + (note.fret || 0);
+        },
+
+        updateTrackTunings(trackID) {
+            const track = this.api?.score?.tracks?.[trackID];
+            const tunings = track?.staves?.[0]?.stringTuning?.tunings;
+            if (Array.isArray(tunings) && tunings.length > 0) {
+                this.trackTunings = [...tunings];
+            } else {
+                this.trackTunings = [43, 38, 33, 28];
+            }
+        },
+
+        mapBeatToFretboardNotes(beat) {
+            if (!beat || !beat.notes || beat.notes.length === 0) {
+                return [];
+            }
+            return beat.notes.map((n) => {
+                const midi = this.getNoteMidi(n);
+                return {
+                    string: n.string,
+                    fret: n.fret,
+                    midi,
+                    noteName: midiToNoteName(midi),
+                    noteLetter: midiToNoteLetter(midi),
+                    isDead: !!n.isDead,
+                    isGhost: !!n.isGhost,
+                };
+            });
+        },
+
+        updateFretboardFromBeat(beat) {
+            if (!beat) {
+                return;
+            }
+            this.activeNotes = this.mapBeatToFretboardNotes(beat);
+
+            let next = beat.nextBeat;
+            let guard = 0;
+            while (next && (!next.notes || next.notes.length === 0) && guard < 16) {
+                next = next.nextBeat;
+                guard++;
+            }
+            this.nextNotes = this.mapBeatToFretboardNotes(next);
+
+            if (beat.voice?.bar) {
+                this.currentBarNumber = (beat.voice.bar.index ?? 0) + 1;
+            }
+            const bar = beat.voice?.bar?.masterBar;
+            if (bar?.tempoAutomations?.length > 0) {
+                this.currentTempo = bar.tempoAutomations[0].tempo;
+            }
+        },
+
+        applyBassVolume() {
+            const level = Math.max(0, Math.min(1.5, (Number(this.bassVolume) || 0) / 100));
+
+            if (this.bassSynthGuide) {
+                this.bassSynthGuide.setVolume(level);
+            }
+
+            if (this.currentAudio === "synth" && this.api?.score?.tracks) {
+                const bassTrack =
+                    findPreferredTrack(this.api.score.tracks, "bass") ||
+                    this.api.score.tracks[this.selectedTrack];
+                if (bassTrack) {
+                    this.api.changeTrackVolume([bassTrack], level);
+                }
+            } else if (this.currentAudio.startsWith("audio-")) {
+                this.audioBassEQ?.setBassLevel(level);
+            }
+        },
+
+        toggleBassMute() {
+            if (this.bassVolume > 0) {
+                this.lastBassVolume = this.bassVolume;
+                this.bassVolume = 0;
+            } else {
+                this.bassVolume = this.lastBassVolume > 0 ? this.lastBassVolume : 100;
+            }
+        },
+
+        tapToSync() {
+            if (this.currentAudio.startsWith("youtube-") && this.youtubePlayer?.getCurrentTime) {
+                const currentSec = this.youtubePlayer.getCurrentTime();
+                this.simpleSyncSecond = parseFloat((-currentSec).toFixed(2));
+                notify({ text: `Sync set to ${this.simpleSyncSecond}s`, type: "success" });
+            } else if (this.currentAudio.startsWith("audio-") && this.$refs.audioPlayer) {
+                const currentSec = this.$refs.audioPlayer.currentTime;
+                this.simpleSyncSecond = parseFloat((-currentSec).toFixed(2));
+                notify({ text: `Sync set to ${this.simpleSyncSecond}s`, type: "success" });
+            }
+        },
+
+        cycleYoutubeLayout() {
+            const order = ["pip", "split", "minimized"];
+            const idx = order.indexOf(this.youtubeLayout);
+            this.youtubeLayout = order[(idx + 1) % order.length];
+        },
+
+        async selectQuickYoutube(item) {
+            this.quickYoutubeUrl = item.videoID;
+            await this.quickAddYoutube(item.title);
+        },
+
+        async quickAddYoutube(customTitle) {
+            this.addingYoutube = true;
+            try {
+                const videoID = extractYoutubeVideoID(this.quickYoutubeUrl);
+                const payload = typeof customTitle === "string" && customTitle ? { videoID, title: customTitle } : { videoID };
+                const res = await fetch(baseURL + `/api/tab/${this.tabID}/youtube`, {
+                    method: "POST",
+                    credentials: "include",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify(payload),
+                });
+                await checkFetch(res);
+                const data = await res.json();
+                this.youtubeList.push({
+                    videoID,
+                    title: data.title || (typeof customTitle === "string" ? customTitle : videoID),
+                    syncMethod: "simple",
+                    simpleSync: 0,
+                    advancedSync: "",
+                });
+                this.quickYoutubeUrl = "";
+                this.showYoutubeModal = false;
+                this.currentAudio = "youtube-" + videoID;
+                notify({ text: "YouTube video linked & saved!", type: "success" });
+            } catch (e) {
+                generalError(e);
+            } finally {
+                this.addingYoutube = false;
+            }
+        },
+
+        async generateAiBassTab() {
+            if (this.aiGenerating) {
+                return;
+            }
+            const activeYt = this.currentAudio.startsWith("youtube-")
+                ? this.currentAudio.substring(8)
+                : this.youtubeList?.[0]?.videoID;
+            const activeAudio = this.currentAudio.startsWith("audio-")
+                ? this.currentAudio.substring(6)
+                : undefined;
+
+            if (!activeYt && !activeAudio && (!this.audioList || this.audioList.length === 0)) {
+                notify({ text: "Añade primero un vídeo de YouTube o un audio para generar la tablatura con IA.", type: "error" });
+                return;
+            }
+
+            this.aiGenerating = true;
+            this.aiJob = { phase: "starting", progress: 5, message: "Iniciando generador IA de bajo..." };
+
+            try {
+                const res = await fetch(baseURL + `/api/tab/${this.tabID}/generate-ai-tab`, {
+                    method: "POST",
+                    credentials: "include",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        videoID: activeAudio ? undefined : activeYt,
+                        audioFilename: activeAudio,
+                        tuning: this.aiTuning,
+                    }),
+                });
+                await checkFetch(res);
+                const data = await res.json();
+                if (data.job) {
+                    this.aiJob = data.job;
+                }
+                this.startAiPolling();
+            } catch (e) {
+                this.aiGenerating = false;
+                this.aiJob = null;
+                generalError(e);
+            }
+        },
+
+        startAiPolling() {
+            if (this.aiPollTimer) {
+                clearInterval(this.aiPollTimer);
+            }
+            this.aiPollTimer = window.setInterval(async () => {
+                try {
+                    const res = await fetch(baseURL + "/api/ai-tab/status", { credentials: "include" });
+                    const data = await res.json();
+                    const job = data.job;
+                    if (!job || String(job.tabID) !== String(this.tabID)) {
+                        return;
+                    }
+                    this.aiJob = job;
+
+                    if (job.phase === "done") {
+                        clearInterval(this.aiPollTimer);
+                        this.aiPollTimer = null;
+                        this.aiGenerating = false;
+                        notify({ text: job.message || "¡Tablatura de bajo generada!", type: "success" });
+                        await this.load(0);
+                    } else if (job.phase === "error") {
+                        clearInterval(this.aiPollTimer);
+                        this.aiPollTimer = null;
+                        this.aiGenerating = false;
+                        notify({ text: job.error || job.message || "Error al generar tablatura", type: "error" });
+                    }
+                } catch {
+                    // ignore transient polling errors
+                }
+            }, 1200);
+        },
+
+        async editPlaylists() {
+            const current = Array.isArray(this.tab.playlists) ? this.tab.playlists.join(", ") : "";
+            const input = window.prompt("Listas / Setlists para esta canción (separadas por coma):", current);
+            if (input === null) {
+                return;
+            }
+            const playlists = input.split(",").map((s) => s.trim()).filter(Boolean);
+            try {
+                const res = await fetch(baseURL + `/api/tab/${this.tabID}/playlists`, {
+                    method: "POST",
+                    credentials: "include",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ playlists }),
+                });
+                await checkFetch(res);
+                this.tab.playlists = playlists;
+                notify({ text: "Listas actualizadas", type: "success" });
+            } catch (e) {
+                generalError(e);
+            }
+        },
+
+        async toggleFav() {
+            try {
+                const nextFav = !this.tab.fav;
+                const res = await fetch(baseURL + `/api/tab/${this.tabID}/fav`, {
+                    method: "POST",
+                    credentials: "include",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ fav: nextFav }),
+                });
+                await checkFetch(res);
+                this.tab.fav = nextFav;
+                notify({
+                    text: nextFav ? "Saved to Favorites" : "Removed from Favorites",
+                    type: "success",
+                });
+            } catch (e) {
+                generalError(e);
+            }
+        },
+
         isDrum() {
             if (!this.api || !this.api.score || !this.api.score.tracks) {
                 return false;
@@ -1631,6 +2077,8 @@ export default defineComponent({
                 this.api.renderTracks([this.api.score.tracks[trackID]]);
                 this.setConfig("trackID", trackID);
             }
+            this.updateTrackTunings(trackID);
+            this.applyBassVolume();
 
             // A practice range is tied to the previous instrument's bars, so it
             // must not carry over to the newly selected track.
@@ -1806,16 +2254,133 @@ export default defineComponent({
 </script>
 
 <template>
-    <div class="main" :class='{ "light": this.setting.scoreColor === "light" }'>
-        <h1>{{ tab.title }}</h1>
-        <h2>{{ tab.artist }}</h2>
+    <div class="main" :class='{ "light": this.setting.scoreColor === "light", "yt-split-active": currentAudio.startsWith("youtube-") && youtubeLayout === "split" }'>
+        <div class="song-header">
+            <div class="song-titles">
+                <h1>{{ tab.title }}</h1>
+                <h2>{{ tab.artist }}</h2>
+            </div>
+            <div class="header-actions" v-if="isLoggedIn">
+                <div v-if="youtubeList.length > 0 || audioList.length > 0" class="input-group input-group-sm ai-gen-group">
+                    <select v-model="aiTuning" class="form-select form-select-sm bg-dark text-light border-success" title="Afinación para generar la tablatura">
+                        <option value="standard4">4c E-A-D-G</option>
+                        <option value="dropd">4c Drop D</option>
+                        <option value="eb4">4c Eb</option>
+                        <option value="standard5">5c B-E-A-D-G</option>
+                    </select>
+                    <button
+                        class="btn btn-sm btn-success"
+                        @click="generateAiBassTab"
+                        :disabled="aiGenerating"
+                        title="Extrae el bajo del vídeo/audio y genera automáticamente la tablatura"
+                    >
+                        {{ aiGenerating ? "Generando IA..." : "Generar Tab IA" }}
+                    </button>
+                </div>
+                <button
+                    class="btn btn-sm btn-outline-info"
+                    @click="showTabSearchModal = true"
+                    title="Search or load Guitar Pro / MusicXML tab for this song"
+                >
+                    <font-awesome-icon :icon='["fas", "magnifying-glass"]' />
+                    Buscar Tab
+                </button>
+                <button
+                    class="btn btn-sm btn-outline-light"
+                    @click="editPlaylists"
+                    title="Asignar a listas / setlists"
+                >
+                    + Lista
+                </button>
+                <button
+                    class="btn btn-sm btn-outline-warning"
+                    @click="toggleFav"
+                    :title="tab.fav ? 'Remove from Favorites' : 'Save to Favorites'"
+                >
+                    <font-awesome-icon :icon='[tab.fav ? "fas" : "far", "star"]' />
+                    {{ tab.fav ? "Saved" : "Save" }}
+                </button>
+            </div>
+        </div>
+
+        <!-- AI Bass Tab Progress Banner -->
+        <div v-if="aiGenerating && aiJob" class="ai-progress-banner">
+            <div class="d-flex justify-content-between small mb-1">
+                <span><strong>Generador IA de Bajo:</strong> {{ aiJob.message }}</span>
+                <span>{{ aiJob.progress }}%</span>
+            </div>
+            <div class="progress" style="height: 8px;">
+                <div
+                    class="progress-bar progress-bar-striped progress-bar-animated bg-success"
+                    role="progressbar"
+                    :style="{ width: `${aiJob.progress}%` }"
+                ></div>
+            </div>
+        </div>
+
         <div class="key-signature badge bg-secondary" v-if="keySignature && setting.showKeySignature">
             {{ keySignature }}
         </div>
+
+        <BassFretboard
+            v-if="showFretboard && !isDrum()"
+            :tunings="trackTunings"
+            :active-notes="activeNotes"
+            :next-notes="nextNotes"
+            :current-bar="currentBarNumber"
+            :total-bars="totalBars"
+            :tempo="currentTempo"
+        />
+
         <div ref="bassTabContainer" v-pre></div>
 
+        <!-- Chromatic Bass Tuner Modal -->
+        <BassTunerModal v-if="showTunerModal" @close="showTunerModal = false" />
+
+        <!-- Tab Search & Quick Replace Modal -->
+        <TabSearchModal
+            v-if="showTabSearchModal"
+            :tab-id="tab.id"
+            :title="tab.title || ''"
+            :artist="tab.artist || ''"
+            @close="showTabSearchModal = false"
+            @replaced="load(selectedTrack)"
+        />
+
+        <!-- Quick Add YouTube Modal -->
+        <div v-if="showYoutubeModal" class="yt-modal-backdrop" @click.self="showYoutubeModal = false">
+            <div class="yt-modal-card">
+                <div class="d-flex justify-content-between align-items-center mb-3">
+                    <h5 class="mb-0">Add YouTube Video</h5>
+                    <font-awesome-icon :icon='["fas", "xmark"]' class="close-btn" @click="showYoutubeModal = false" />
+                </div>
+                <YoutubeSearch
+                    :initial-query="[tab.artist, tab.title, 'bass'].filter(Boolean).join(' ')"
+                    action-label="Usar"
+                    @select="selectQuickYoutube"
+                    class="mb-3"
+                />
+                <p class="text-secondary small mb-2">
+                    O pega directamente una URL de YouTube. Solo se guarda el enlace, no el vídeo.
+                </p>
+                <input
+                    v-model="quickYoutubeUrl"
+                    type="text"
+                    class="form-control mb-3"
+                    placeholder="https://www.youtube.com/watch?v=... or https://youtu.be/..."
+                    @keyup.enter="quickAddYoutube()"
+                />
+                <div class="d-flex justify-content-end gap-2">
+                    <button class="btn btn-secondary" @click="showYoutubeModal = false">Cancel</button>
+                    <button class="btn btn-primary" @click="quickAddYoutube()" :disabled="addingYoutube || !quickYoutubeUrl.trim()">
+                        {{ addingYoutube ? "Saving..." : "Save & Play" }}
+                    </button>
+                </div>
+            </div>
+        </div>
+
         <!-- Just add a margin, don't let youtube player overlay the tab -->
-        <div :class='{ "yt-margin": currentAudio.startsWith(`youtube-`) }'></div>
+        <div :class='{ "yt-margin": currentAudio.startsWith(`youtube-`) && youtubeLayout === "pip" }'></div>
 
         <div class="toolbar" :class='{ "auto-hide": setting.toolbarAutoHide }'>
             <div class="scroll">
@@ -1851,6 +2416,15 @@ export default defineComponent({
                     <font-awesome-icon :icon='["fas", "check"]' v-if="isLooping" />
                     Loop
                 </button>
+                <button
+                    v-if="isLooping"
+                    class="btn btn-outline-info btn-sm"
+                    @click="progressiveLoop = !progressiveLoop"
+                    :class="{ active: progressiveLoop }"
+                    title="Increase speed +5% after each loop"
+                >
+                    +5%/loop
+                </button>
                 <button class="btn btn-secondary" @click="countIn()" :class='{ active: enableCountIn }'>
                     <font-awesome-icon :icon='["fas", "check"]' v-if="enableCountIn" />
                     Count in
@@ -1860,8 +2434,36 @@ export default defineComponent({
                     Metronome
                 </button>
 
-                <div class="select-percentage">
-                    Speed: <input type="number" class="form-control" min="0" max="1000" step="1" v-model="speed" /> (%)
+                <!-- Dedicated Bass Volume Control -->
+                <div class="bass-volume-control" title="Adjust Electric Bass Volume (Synth / Guide / EQ)">
+                    <button class="btn btn-sm btn-outline-secondary" @click="toggleBassMute" :title="bassVolume === 0 ? 'Unmute Bass' : 'Mute Bass'">
+                        <font-awesome-icon :icon='["fas", bassVolume === 0 ? "volume-xmark" : "volume-high"]' />
+                    </button>
+                    <span class="vol-label">Bass</span>
+                    <input type="range" class="form-range vol-slider" min="0" max="150" step="5" v-model.number="bassVolume" />
+                    <span class="vol-pct">{{ bassVolume }}%</span>
+                </div>
+
+                <!-- YouTube Volume Control -->
+                <div v-if='currentAudio.startsWith("youtube-")' class="bass-volume-control yt-vol" title="YouTube Video Volume">
+                    <span class="vol-label">YT</span>
+                    <input type="range" class="form-range vol-slider" min="0" max="100" step="5" v-model.number="youtubeVolume" />
+                    <span class="vol-pct">{{ youtubeVolume }}%</span>
+                </div>
+
+                <button class="btn btn-secondary" @click="showFretboard = !showFretboard" :class="{ active: showFretboard }" v-if="!isDrum()" title="Atajo: F">
+                    <font-awesome-icon :icon='["fas", "check"]' v-if="showFretboard" />
+                    Fretboard
+                </button>
+
+                <button class="btn btn-outline-info" @click="showTunerModal = true" title="Afinador cromático de bajo">
+                    Afinador
+                </button>
+
+                <div class="select-percentage speed-control">
+                    <span>Speed:</span>
+                    <input type="range" class="form-range vol-slider" min="25" max="150" step="5" v-model.number="speed" />
+                    <input type="number" class="form-control" min="0" max="1000" step="1" v-model="speed" /> (%)
                 </div>
 
                 <div class="btn-edit" v-if="isLoggedIn">
@@ -1899,8 +2501,8 @@ export default defineComponent({
                     <div class="name">Embedded Backing Track</div>
                 </div>
 
-                <div class="audio item" @click="audioYoutube(youtube.videoID)" v-for="youtube in youtubeList" :key="youtube.id" :class='{ active: currentAudio === "youtube-" + youtube.videoID }'>
-                    <div class="name">Youtube: {{ youtube.videoID }}</div>
+                <div class="audio item" @click="audioYoutube(youtube.videoID)" v-for="youtube in youtubeList" :key="youtube.videoID" :class='{ active: currentAudio === "youtube-" + youtube.videoID }'>
+                    <div class="name">YouTube: {{ youtube.title || youtube.videoID }}</div>
                 </div>
 
                 <div class="audio item" @click="audioFile(audio.filename)" v-for="audio in audioList" :key="audio.filename" :class='{ active: currentAudio === "audio-" + audio.filename }'>
@@ -1917,20 +2519,35 @@ export default defineComponent({
                     <div class="name">No Audio (Mute)</div>
                 </div>
 
-                <div class="ms-4 me-4 mt-3 mb-3" v-if="isLoggedIn">
-                    <router-link :to="`/tab/${tab.id}/edit/audio`">Add Youtube or Audio File...</router-link>
+                <div class="ms-4 me-4 mt-3 mb-3 d-flex flex-column gap-2" v-if="isLoggedIn">
+                    <button class="btn btn-sm btn-primary" @click="showYoutubeModal = true; closeAllList()">
+                        <font-awesome-icon :icon='["fas", "plus"]' /> Add YouTube Video
+                    </button>
+                    <router-link :to="`/tab/${tab.id}/edit/audio`">Manage Audio, Stems & Sync...</router-link>
                 </div>
             </div>
 
             <!-- USE v-show, because youtube player is not vue  -->
-            <div v-show='currentAudio.startsWith("youtube-") || currentAudio.startsWith("audio-")' class="player-container">
+            <div
+                v-show='currentAudio.startsWith("youtube-") || currentAudio.startsWith("audio-")'
+                class="player-container"
+                :class="[`layout-${youtubeLayout}`]"
+            >
                 <!-- Simple sync edit -->
                 <div class="sync-offset ps-3 pe-3 p-2" v-if='syncMethod === "simple" && isLoggedIn && setting.showSyncOffset'>
                     Sync Offset: <input type="number" class="form-control" min="-100000" max="100000" step="0.1" v-model="simpleSyncSecond" /> s
+                    <button class="btn btn-sm btn-outline-info ms-2" @click="tapToSync" title="Set bar 1 to current playback position">
+                        Tap Sync
+                    </button>
                 </div>
 
                 <!-- Youtube Player -->
-                <div v-show='currentAudio.startsWith("youtube-")'>
+                <div v-show='currentAudio.startsWith("youtube-")' class="yt-wrapper">
+                    <div class="yt-layout-bar" v-if='currentAudio.startsWith("youtube-")'>
+                        <button class="btn btn-xs btn-dark" @click="cycleYoutubeLayout" title="Switch YouTube layout (PiP / Split / Audio Only)">
+                            Layout: {{ youtubeLayout.toUpperCase() }}
+                        </button>
+                    </div>
                     <div ref="youtube" class="player"></div>
                 </div>
 
@@ -2212,5 +2829,142 @@ $padding: 20px;
 .key-signature {
     position: absolute;
     margin-left: 30px;
+}
+
+.song-header {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    position: relative;
+    padding-top: 8px;
+
+    .song-titles {
+        text-align: center;
+    }
+
+    .header-actions {
+        position: absolute;
+        right: 10px;
+        top: 12px;
+        display: flex;
+        gap: 8px;
+    }
+}
+
+.ai-progress-banner {
+    background: #1b2420;
+    border: 1px solid #2b6a48;
+    border-radius: 8px;
+    padding: 10px 14px;
+    margin: 10px 0;
+    color: #d1f2e0;
+}
+
+.bass-volume-control {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    background: rgba(50, 57, 62, 0.9);
+    padding: 4px 10px;
+    border-radius: 6px;
+    height: 44px;
+    white-space: nowrap;
+
+    .vol-label {
+        font-size: 0.8rem;
+        font-weight: 600;
+        color: #ced4da;
+    }
+
+    .vol-slider {
+        width: 80px;
+        cursor: pointer;
+    }
+
+    .vol-pct {
+        font-size: 0.78rem;
+        min-width: 36px;
+        text-align: right;
+        font-variant-numeric: tabular-nums;
+    }
+}
+
+.speed-control {
+    .vol-slider {
+        width: 75px;
+        cursor: pointer;
+    }
+    input[type="number"] {
+        min-width: 68px;
+        width: 68px;
+    }
+}
+
+.yt-wrapper {
+    position: relative;
+
+    .yt-layout-bar {
+        display: flex;
+        justify-content: flex-end;
+        background: #181c20;
+        padding: 2px 6px;
+        border-radius: 6px 6px 0 0;
+
+        .btn-xs {
+            font-size: 0.7rem;
+            padding: 1px 6px;
+        }
+    }
+}
+
+.player-container {
+    &.layout-split {
+        position: fixed;
+        top: 56px;
+        right: 16px;
+        bottom: auto;
+        z-index: 950;
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+    }
+
+    &.layout-minimized {
+        .player {
+            height: 0 !important;
+            width: 0 !important;
+            overflow: hidden;
+            opacity: 0;
+            pointer-events: none;
+        }
+    }
+}
+
+.yt-modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.65);
+    z-index: 2000;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+}
+
+.yt-modal-card {
+    background: #212529;
+    color: #f8f9fa;
+    border: 1px solid #3c4248;
+    border-radius: 10px;
+    padding: 20px;
+    width: 100%;
+    max-width: 560px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+
+    .close-btn {
+        cursor: pointer;
+        color: #adb5bd;
+        &:hover {
+            color: #fff;
+        }
+    }
 }
 </style>
